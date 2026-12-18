@@ -1,0 +1,11 @@
+# PlatformIO build output and caches
+.pio/
+**/.pio/
+.pioenvs/
+.piolibdeps/
+# Editor / OS
+.vscode/
+*.code-workspace
+.DS_Store
+Thumbs.db
+desktop.ini
