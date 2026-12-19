@@ -20,6 +20,7 @@ struct NodeCal {
   float    hpR;          // needle spacing r, m         (hp_r)
   float    hpLen;        // heated needle length, m     (hp_len)
   float    hpCs;         // soil solids heat capacity, MJ/m3K per g/cm3 (hp_cs)
+  float    leakTh;       // leak comb volts above this = water (leak_th)
   float    tiltRef[3];   // gravity vector at install   (tilt_x/y/z)
   bool     tiltRefValid;
   uint8_t  ds10[8];      // DS18B20 ROM at 10 cm        (ds_10)
@@ -38,6 +39,7 @@ static void calDefaults(NodeCal& c) {
   c.ecK = 1.0f;
   c.ntcBeta = 3950.0f; c.ntcR0 = 10000.0f;
   c.hpR = 0.006f;  c.hpLen = 0.035f; c.hpCs = 0.80f;
+  c.leakTh = LEAK_THRESH_V;
 }
 
 static void calLoad(NodeCal& c) {
@@ -60,6 +62,7 @@ static void calLoad(NodeCal& c) {
   c.hpR     = p.getFloat("hp_r", c.hpR);
   c.hpLen   = p.getFloat("hp_len", c.hpLen);
   c.hpCs    = p.getFloat("hp_cs", c.hpCs);
+  c.leakTh  = p.getFloat("leak_th", c.leakTh);
   if (p.isKey("tilt_x")) {
     c.tiltRef[0] = p.getFloat("tilt_x", 0);
     c.tiltRef[1] = p.getFloat("tilt_y", 0);
@@ -87,7 +90,7 @@ static void calPrint(const NodeCal& c) {
   Serial.printf("M1 dry=%.3f wet=%.3f | M2 dry=%.3f wet=%.3f | theta=%.3f*idx+%.3f\n",
                 c.m1Dry, c.m1Wet, c.m2Dry, c.m2Wet, c.thA, c.thB);
   Serial.printf("EC K=%.4f /cm | NTC beta=%.0f R0=%.0f\n", c.ecK, c.ntcBeta, c.ntcR0);
-  Serial.printf("HP r=%.5f m len=%.4f m cs=%.3f\n", c.hpR, c.hpLen, c.hpCs);
+  Serial.printf("HP r=%.5f m len=%.4f m cs=%.3f | leak above %.3f V\n", c.hpR, c.hpLen, c.hpCs, c.leakTh);
   Serial.printf("tilt ref %s (%.3f %.3f %.3f) | DS18B20 order %s\n",
                 c.tiltRefValid ? "set" : "NOT SET", c.tiltRef[0], c.tiltRef[1], c.tiltRef[2],
                 c.dsAssigned ? "assigned" : "NOT assigned (bus order used)");

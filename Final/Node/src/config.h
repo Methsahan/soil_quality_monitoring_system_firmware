@@ -14,6 +14,8 @@
 #define TZ_OFFSET_MIN          330       // Sri Lanka = UTC+5:30 (used only for the pulse hour)
 #define WAKES_PER_PULSE_NO_TIME 48       // if no time from gateway yet: one pulse every 48 wakes
 #define SHOCK_EVENT_HOLDOFF_S  300       // do not send more than one shock event per 5 min
+#define HAZARD_CHECK_MIN       5         // between readings: short wake to check leak / tilt / humidity,
+                                         // packet only if a hazard changed. 0 = off (next reading only)
 
 // ---------------- Live / calibration mode ----------------
 // The node stays awake, reads every LIVE_PERIOD_S and takes commands from the

@@ -47,8 +47,15 @@
 #define AP_SSID          "SMS-Gateway"
 #define AP_PASS          "12345678"           // CHANGE before the field (min 8 characters)
 #define WIFI_TX_POWER    WIFI_POWER_8_5dBm    // same as your working receiver (SuperMini antenna)
-#define WIFI_STA_SSID    ""                   // optional: join a Wi-Fi network as well
+#if __has_include("secrets.h")
+#include "secrets.h"
+#endif
+#ifndef WIFI_STA_SSID
+#define WIFI_STA_SSID    ""                   // first default only: the router is set on the gateway page and kept in flash
+#endif
+#ifndef WIFI_STA_PASS
 #define WIFI_STA_PASS    ""
+#endif
 
 #define ETH_ENABLE       1
 #define ETH_DHCP_TIMEOUT_MS 6000
@@ -58,11 +65,37 @@
 #define ETH_STATIC_GW    IPAddress(192, 168, 1, 1)
 #define ETH_STATIC_MASK  IPAddress(255, 255, 255, 0)
 
-// Optional cloud upload: HTTP POST of one JSON object per packet.
+// Website upload: one JSON object per node packet, POST CLOUD_PATH.
 // Leave CLOUD_HOST empty to disable (data is always kept on the SD card).
+//  - Vercel (HTTPS):  CLOUD_HOST "<project>.vercel.app", CLOUD_PORT 443, CLOUD_TLS 1.
+//    HTTPS goes over Wi-Fi only (the W5500 has no TLS), so set WIFI_STA_SSID/PASS.
+//  - Local PC (HTTP): CLOUD_HOST "<PC IPv4>", CLOUD_PORT 3000, CLOUD_TLS 0 (Ethernet or Wi-Fi).
+// CLOUD_KEY must match INGEST_KEY on the website ("" if the website has none).
+// Put the real host, key, bypass secret and Wi-Fi password in src/secrets.h (not committed to git,
+// see secrets.example.h); anything defined there overrides the defaults below.
+#if __has_include("secrets.h")
+#include "secrets.h"
+#endif
+#ifndef CLOUD_HOST
 #define CLOUD_HOST       ""
-#define CLOUD_PORT       80
+#endif
+#ifndef CLOUD_PORT
+#define CLOUD_PORT       443
+#endif
+#ifndef CLOUD_TLS
+#define CLOUD_TLS        1
+#endif
 #define CLOUD_PATH       "/api/sms/ingest"
+#ifndef CLOUD_KEY
+#define CLOUD_KEY        ""
+#endif
+// Vercel projects with Deployment Protection: the project's "Protection Bypass for Automation" secret ("" if none)
+#ifndef CLOUD_BYPASS
+#define CLOUD_BYPASS     ""
+#endif
+#define CLOUD_TIMEOUT_MS 10000                // TLS handshake + reply
+#define GATEWAY_ID       "GW1"                // name of this gateway on the website (1-7 letters/digits)
+#define GW_REPORT_MIN    10                   // gateway status report to the website (also with no node on)
 
 #define NTP_SERVER       "pool.ntp.org"
 #define TZ_OFFSET_MIN    330                  // Sri Lanka UTC+5:30 (display + file names)

@@ -74,7 +74,12 @@ For 10 minutes after power-on, the node stays awake in live mode for installatio
   - *Compaction rising*: ρb is within 0.05 of the limit, or has risen by 0.05 g/cm³ since last month.
   - *Sensor fault* and *no packet for 2 cycles*.
 - **Passive method.** A 24 h sine is fitted to the 10 cm and 20 cm temperatures. The phase lag gives α = Δz²/(2ωΔt²), and the amplitude ratio is shown for comparison. A result needs about 20 h of data.
-- **Cloud.** The gateway sends an HTTP POST of JSON to `CLOUD_HOST`. The JSON holds the raw C, θ, EC and T for the cloud ML model, plus CQI, SSI and α. Failed posts are stored in `/outbox.jsonl` on the SD card and sent again later.
+- **Website.** For each node packet, the gateway POSTs JSON to `https://CLOUD_HOST/api/sms/ingest` with the header `X-API-Key: CLOUD_KEY`.
+  - The JSON holds the raw C, θ, EC and T for the later ML model, plus CQI, SSI, α, the energy mode, the reporting interval and the node's current warnings. The dashboard builds its warnings and notifications from these.
+  - HTTPS goes over Wi-Fi only, because the W5500 Ethernet chip has no TLS. Plain HTTP to a PC on the LAN (`CLOUD_TLS 0`) can also use Ethernet.
+  - Failed posts are stored in `/outbox.jsonl` on the SD card and sent again later.
+  - The gateway's own page shows the upload status: OK, key rejected, or how many kB are waiting on the SD card.
+  - The node firmware needs no change for the website, because the node only talks to the gateway over LoRa.
 - **Watchdogs.** The node restarts if it hangs for 180 s, and the gateway if it hangs for 60 s.
 
 ## Before the field
@@ -82,7 +87,9 @@ For 10 minutes after power-on, the node stays awake in live mode for installatio
 | Where | What |
 |---|---|
 | `Node/src/config.h` | `NODE_AP_PASS`: change it. `DEFAULT_NODE_ID`, or rename each node from the web page. |
-| `Gateway/src/config.h` | `AP_PASS`: change it. Also `CLOUD_HOST` and `WIFI_STA_SSID`/`PASS` if the gateway has internet. |
+| `Gateway/src/config.h` | `AP_PASS`: change it. |
+| `Gateway/src/secrets.h` (copy `secrets.example.h`; not in git) | `CLOUD_HOST`, `CLOUD_KEY` (the website's `INGEST_KEY`) |
+| Gateway page, **Internet Wi-Fi** card | The router name and password: Scan, pick the network, type the password, then Save and connect. Kept in flash, so it survives restarts and re-flashing. |
 | `Gateway/src/decisions.h` | **Starting values.** Replace the crop bands and weights and the trafficable θ limits with the agronomy team's thresholds. |
 | `Gateway/src/config.h` | `DEPTH_T1_M` / `DEPTH_T2_M`: the real depths of the two DS18B20 rings. |
 

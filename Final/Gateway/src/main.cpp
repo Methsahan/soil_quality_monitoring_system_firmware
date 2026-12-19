@@ -37,6 +37,7 @@
 #include <Wire.h>
 #include <LoRa.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <WebServer.h>
 #include <SD.h>
 #include <Ethernet.h>
@@ -127,6 +128,8 @@ uint32_t totalRx = 0, badRx = 0;
 // gateway self-check
 float boxRh = NAN, boxT = NAN, boxP = NAN, boxTilt = NAN, v5 = NAN;
 bool boxLeak = false;
+float leakMv = NAN;                     // box leak comb, mV (dry is high, water pulls it down)
+int leakThMv = LEAK_THRESH_MV;          // below this = water. Set with /api/leakth or "leakth <mV>" (NVS gwcal/leak_mv)
 float tiltRef[3]; bool tiltRefValid = false;
 
 // alarms
@@ -273,30 +276,84 @@ String nodeJson(const NodeState& n) {
   s += ",\"emode\":" + jnum(n.raw[RW_EMODE], 0) + ",\"crop\":" + jstr(CROPS[n.crop].name) + ",\"texture\":" + jstr(TEXTURES[n.tex].name);
   s += ",\"cqi\":" + jnum(n.cqi, 1) + ",\"ssi\":" + jnum(n.ssi, 3) + ",\"rho_rise\":" + jnum(n.rhoRise, 3);
   for (int i = 0; i < 5; i++) s += ",\"s_" + String(CQI_SUB_NAMES[i]) + "\":" + jnum(n.sub[i], 3);
-  s += ",\"alpha_passive\":" + jnum(n.pas.ok ? n.pas.alpha : NAN, 4) + ",\"lag_h\":" + jnum(n.pas.ok ? n.pas.lagH : NAN, 2) + "}";
+  s += ",\"alpha_passive\":" + jnum(n.pas.ok ? n.pas.alpha : NAN, 4) + ",\"lag_h\":" + jnum(n.pas.ok ? n.pas.lagH : NAN, 2);
+  s += ",\"interval\":" + String(n.intervalMin);
+  // this node's current alerts, exactly as shown on the OLED / gateway page (k = stable key)
+  s += ",\"alerts\":[";
+  String pre = String(n.id) + ":";
+  bool first = true;
+  for (int i = 0; i < alarmCount; i++) {
+    if (!alarms[i].key.startsWith(pre)) continue;
+    if (!first) s += ',';
+    first = false;
+    String t = alarms[i].text;
+    if (t.startsWith(String(n.id) + ": ")) t = t.substring(strlen(n.id) + 2);
+    s += "{\"k\":" + jstr(alarms[i].key.substring(pre.length())) + ",\"t\":" + jstr(t) + ",\"c\":" + (alarms[i].critical ? "true" : "false") + "}";
+  }
+  s += "]}";
   return s;
 }
 
-bool cloudOnline() { return strlen(CLOUD_HOST) > 0 && (ethUp || WiFi.status() == WL_CONNECTED); }
+// HTTPS needs Wi-Fi (the W5500 Ethernet stack has no TLS); plain HTTP uses Ethernet first.
+bool cloudOnline() {
+  if (strlen(CLOUD_HOST) == 0) return false;
+  return CLOUD_TLS ? WiFi.status() == WL_CONNECTED : (ethUp || WiFi.status() == WL_CONNECTED);
+}
 
-// true = delivered (HTTP 2xx)
+// website upload status (gateway page + serial)
+int cloudLastCode = 0;          // last HTTP status, 0 = could not connect
+time_t cloudLastOk = 0;         // UTC of the last delivered post
+uint32_t cloudSent = 0, cloudFailed = 0;
+
+// true = done with this post (delivered, or refused for good); false = keep it and retry later
 bool cloudPost(const String& json) {
   Client* c = nullptr;
-  EthernetClient ec; WiFiClient wc;
-  if (ethUp) c = &ec; else if (WiFi.status() == WL_CONNECTED) c = &wc; else return false;
-  c->setTimeout(2000);
-  if (!c->connect(CLOUD_HOST, CLOUD_PORT)) { Serial.println("cloud: connect failed"); return false; }
-  c->printf("POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %u\r\nConnection: close\r\n\r\n",
+  EthernetClient ec; WiFiClient wc; WiFiClientSecure sc;
+  if (CLOUD_TLS) {
+    if (WiFi.status() != WL_CONNECTED) return false;
+    sc.setInsecure();             // encrypted; the server certificate is not checked (no CA bundle on the gateway)
+    sc.setHandshakeTimeout(CLOUD_TIMEOUT_MS / 1000);
+    c = &sc;
+  } else if (ethUp) c = &ec;
+  else if (WiFi.status() == WL_CONNECTED) c = &wc;
+  else return false;
+  c->setTimeout(CLOUD_TIMEOUT_MS);
+  esp_task_wdt_reset();
+  if (!c->connect(CLOUD_HOST, CLOUD_PORT)) {
+    Serial.println("cloud: connect failed");
+    cloudLastCode = 0; cloudFailed++;
+    return false;
+  }
+  c->printf("POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %u\r\n",
             CLOUD_PATH, CLOUD_HOST, json.length());
+  if (strlen(CLOUD_KEY)) c->printf("X-API-Key: %s\r\n", CLOUD_KEY);
+  if (strlen(CLOUD_BYPASS)) c->printf("x-vercel-protection-bypass: %s\r\n", CLOUD_BYPASS);
+  c->print("User-Agent: sms-gateway\r\nConnection: close\r\n\r\n");
   c->print(json);
   uint32_t t0 = millis();
-  while (!c->available() && millis() - t0 < 2000) delay(5);
+  while (!c->available() && c->connected() && millis() - t0 < CLOUD_TIMEOUT_MS) delay(5);
   String status = c->readStringUntil('\n');
-  Serial.printf("cloud: %s\n", status.c_str());
+  status.trim();
+  Serial.printf("cloud: %s\n", status.length() ? status.c_str() : "no reply");
   c->stop();
+  esp_task_wdt_reset();
   int sp = status.indexOf(' ');
   int code = sp > 0 ? status.substring(sp + 1).toInt() : 0;
-  return code >= 200 && code < 300;
+  cloudLastCode = code;
+  bool ok = code >= 200 && code < 300;
+  if (ok) { cloudSent++; cloudLastOk = utcNow(); return true; }
+  cloudFailed++;
+  if (code == 401) Serial.println("cloud: rejected, CLOUD_KEY does not match the website's INGEST_KEY");
+  // 400/413/422: the website will never accept this post, drop it instead of retrying forever
+  return code == 400 || code == 413 || code == 422;
+}
+
+size_t outboxBytes() {
+  if (!sdOk || !SD.exists(OUTBOX_PATH)) return 0;
+  File f = SD.open(OUTBOX_PATH, FILE_READ);
+  size_t n = f ? f.size() : 0;
+  if (f) f.close();
+  return n;
 }
 
 // ---------------- store-and-forward outbox (SD) ----------------
@@ -578,6 +635,8 @@ void sendAck(NodeState& n, uint32_t seq) {
 }
 
 // D|node|seq|reason|flags|csv
+void evaluateAlarms();
+String flagText(uint32_t f);
 void handleData(const String& s, int rssi, float snr) {
   int p[5];
   splitPipes(s, p, 5);
@@ -609,6 +668,10 @@ void handleData(const String& s, int rssi, float snr) {
     n.f[F_VIN] = vals[F_VIN]; n.f[F_TILT] = vals[F_TILT];
     logEvent("WARN", String(n.id) + " was hit or moved (tilt " + fmtField(vals[F_TILT], 1) + " deg)");
     beep(2);
+  } else if (reason == 'A') {
+    // hazard change: from deep sleep only some fields are filled, keep the rest
+    for (int i = 0; i < F_COUNT; i++) if (!isnan(vals[i])) n.f[i] = vals[i];
+    logEvent("INFO", String(n.id) + " hazard change: " + flagText(flags & FL_HAZARD_MASK));
   } else {
     for (int i = 0; i < F_COUNT; i++) n.f[i] = vals[i];
   }
@@ -620,13 +683,14 @@ void handleData(const String& s, int rssi, float snr) {
     float rho = densityNow(n);
     if (!isnan(rho) && reason != 'L') { rhoAdd(n.id, rho); n.rhoRise = rhoMonthRise(n.id); }
   }
-  if (reason != 'S') passiveAdd(n);
+  if (reason != 'S' && reason != 'A') passiveAdd(n);
   computeDecisions(n);
   Serial.printf("RX %s #%lu %c flags %lX RSSI %d SNR %.1f\n", n.id, (unsigned long)seq, reason, (unsigned long)flags, rssi, snr);
 
   if (reason == 'L') return;                          // live mode: web UI only, not logged
   addHistory(n.id, seq, rssi, snr, flags, reason, s);
   logPacket(n, rssi, snr);
+  evaluateAlarms();                                   // alerts in the cloud post match this packet
   cloudSend(nodeJson(n));
 }
 
@@ -694,8 +758,20 @@ void loraPoll() {
 // =====================================================================
 //  Self-checks and alarms
 // =====================================================================
+// box leak threshold (mV), kept through power loss
+bool setLeakTh(int mv) {
+  if (mv < 100 || mv > 3000) return false;
+  leakThMv = mv;
+  Preferences p; p.begin("gwcal", false); p.putInt("leak_mv", mv); p.end();
+  boxLeak = leakMv < leakThMv;
+  logEvent("INFO", "box leak threshold " + String(mv) + " mV");
+  return true;
+}
+
 void readBox(bool slow) {
-  boxLeak = analogReadMilliVolts(PIN_LEAK) < LEAK_THRESH_MV;
+  long lm = 0; for (int i = 0; i < 8; i++) lm += analogReadMilliVolts(PIN_LEAK);
+  leakMv = lm / 8.0f;
+  boxLeak = leakMv < leakThMv;
   long mv = 0; for (int i = 0; i < 8; i++) mv += analogReadMilliVolts(PIN_VSENSE5);
   v5 = mv / 8.0f * 2.0f / 1000.0f;   // note: C3 ADC tops out near 2.5 V (= 5.0 V here)
   if (!slow) return;
@@ -874,6 +950,108 @@ String uiNodeJson(const NodeState& n, time_t now) {
   return s;
 }
 
+// =====================================================================
+//  Router Wi-Fi (station): name and password are set on this gateway's own
+//  web page and kept in flash (NVS "gwwifi"). secrets.h only gives the first default.
+// =====================================================================
+String staSsid, staPass;
+
+void wifiLoad() {
+  Preferences p; p.begin("gwwifi", true);
+  if (p.isKey("ssid")) { staSsid = p.getString("ssid", ""); staPass = p.getString("pass", ""); }
+  else { staSsid = WIFI_STA_SSID; staPass = WIFI_STA_PASS; }
+  p.end();
+}
+void wifiSave() {
+  Preferences p; p.begin("gwwifi", false);
+  p.putString("ssid", staSsid); p.putString("pass", staPass);
+  p.end();
+}
+void wifiApply() {                    // (re)join the router; the gateway's own access point stays up
+  WiFi.disconnect(false, false);
+  if (staSsid.length()) WiFi.begin(staSsid.c_str(), staPass.c_str());
+}
+const char* wifiState() {
+  if (!staSsid.length()) return "off";
+  switch (WiFi.status()) {
+    case WL_CONNECTED:     return "connected";
+    case WL_NO_SSID_AVAIL: return "not found";
+    case WL_CONNECT_FAILED: return "failed";
+    default:               return "connecting";
+  }
+}
+String wifiJson() {
+  String s = "{\"ssid\":" + jstr(staSsid) + ",\"state\":\"" + wifiState() + "\"";
+  if (WiFi.status() == WL_CONNECTED) s += ",\"ip\":" + jstr(WiFi.localIP().toString()) + ",\"rssi\":" + String(WiFi.RSSI());
+  return s + "}";
+}
+// networks in range; the scan runs in the background, the page asks again until it is done
+String wifiScanJson() {
+  int n = WiFi.scanComplete();
+  if (n == WIFI_SCAN_RUNNING) return "{\"busy\":true}";
+  if (n < 0) { WiFi.scanNetworks(true, false); return "{\"busy\":true}"; }
+  String s = "{\"busy\":false,\"nets\":[";
+  int added = 0;
+  for (int i = 0; i < n && added < 20; i++) {          // sorted strongest first; keep one entry per name
+    String id = WiFi.SSID(i);
+    if (!id.length()) continue;
+    bool dup = false;
+    for (int j = 0; j < i && !dup; j++) dup = WiFi.SSID(j) == id;
+    if (dup) continue;
+    if (added++) s += ',';
+    s += "{\"ssid\":" + jstr(id) + ",\"rssi\":" + String(WiFi.RSSI(i)) + ",\"open\":" + (WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "true" : "false") + "}";
+  }
+  WiFi.scanDelete();
+  return s + "]}";
+}
+// log the connection and set the clock as soon as the router connection comes up
+void wifiTask() {
+  static bool was = false;
+  bool up = WiFi.status() == WL_CONNECTED;
+  if (up && !was) { logEvent("INFO", "Wi-Fi connected to " + staSsid + ", " + WiFi.localIP().toString()); tryNtp(); }
+  else if (!up && was) logEvent("WARN", "Wi-Fi connection to " + staSsid + " lost");
+  was = up;
+}
+
+// Gateway status report for the website ({"kind":"gateway"}): sent every GW_REPORT_MIN minutes,
+// so the website knows the gateway is alive even when no node is on. Not queued on the SD card:
+// an old status is of no use, the next report replaces it.
+String gatewayJson() {
+  int heard = 0;
+  for (auto& n : nodes) if (n.used) heard++;
+  String s = "{\"kind\":\"gateway\",\"id\":\"" GATEWAY_ID "\",\"fw\":\"final\",\"report_min\":" + String(GW_REPORT_MIN);
+  s += ",\"uptime_s\":" + String((unsigned long)(millis() / 1000));
+  s += ",\"v5\":" + jnum(v5, 2) + ",\"rh\":" + jnum(boxRh, 1) + ",\"t\":" + jnum(boxT, 1) + ",\"p_hpa\":" + jnum(boxP, 1) + ",\"tilt\":" + jnum(boxTilt, 1);
+  s += ",\"leak\":" + String(boxLeak ? "true" : "false") + ",\"leak_mv\":" + jnum(leakMv, 0) + ",\"leak_th\":" + String(leakThMv) + ",\"lora\":" + (loraOk ? "true" : "false") + ",\"sd\":" + (sdOk ? "true" : "false") + ",\"rtc\":" + (rtcOk ? "true" : "false");
+  s += ",\"eth\":" + jstr(ethUp ? Ethernet.localIP().toString() : String(""));
+  if (WiFi.status() == WL_CONNECTED) s += ",\"wifi_ssid\":" + jstr(staSsid) + ",\"wifi_rssi\":" + String(WiFi.RSSI());
+  s += ",\"rx\":" + String(totalRx) + ",\"bad\":" + String(badRx) + ",\"nodes\":" + String(heard) + ",\"outbox\":" + String((unsigned long)outboxBytes());
+  s += ",\"alerts\":[";                 // the gateway's own alarms ("GW:..."), without the prefix
+  bool first = true;
+  for (int i = 0; i < alarmCount; i++) {
+    if (!alarms[i].key.startsWith("GW:")) continue;
+    if (!first) s += ',';
+    first = false;
+    String t = alarms[i].text;
+    if (t.startsWith("Gateway: ")) t = t.substring(9);
+    s += "{\"k\":" + jstr(alarms[i].key.substring(3)) + ",\"t\":" + jstr(t) + ",\"c\":" + (alarms[i].critical ? "true" : "false") + "}";
+  }
+  return s + "]}";
+}
+
+// first report soon after the internet comes up, then every GW_REPORT_MIN
+void gatewayReportTask() {
+  static uint32_t last = 0;
+  static bool sentOnce = false;
+  if (!cloudOnline() || !radioQuiet() || cloudQn) return;            // node data first
+  uint32_t period = (uint32_t)GW_REPORT_MIN * 60000UL;
+  if (sentOnce && millis() - last < period) return;
+  if (!sentOnce && millis() - last < 15000 && last) return;          // retry the first one every 15 s
+  last = millis();
+  evaluateAlarms();
+  if (cloudPost(gatewayJson())) sentOnce = true;
+}
+
 String uiJson(bool files) {
   time_t now = utcNow();
   String s;
@@ -881,11 +1059,15 @@ String uiJson(bool files) {
   s += "{\"now\":" + jstr(fmtLocal(now)) + ",\"gw\":{";
   s += "\"v5\":" + jnum(v5, 2) + ",\"rh\":" + jnum(boxRh, 1) + ",\"t\":" + jnum(boxT, 1) + ",\"p\":" + jnum(boxP, 1);
   s += ",\"tilt\":" + jnum(boxTilt, 1) + ",\"tiltref\":" + (tiltRefValid ? "true" : "false");
-  s += ",\"leak\":" + String(boxLeak ? "true" : "false") + ",\"sd\":" + (sdOk ? "true" : "false");
+  s += ",\"leak\":" + String(boxLeak ? "true" : "false") + ",\"leak_mv\":" + jnum(leakMv, 0) + ",\"leak_th\":" + String(leakThMv) + ",\"sd\":" + (sdOk ? "true" : "false");
   s += ",\"lora\":" + String(loraOk ? "true" : "false") + ",\"rtc\":" + (rtcOk ? "true" : "false");
   s += ",\"eth\":" + jstr(ethUp ? Ethernet.localIP().toString() : String(""));
   s += ",\"ap\":" + jstr(WiFi.softAPIP().toString());
-  s += ",\"rx\":" + String(totalRx) + ",\"bad\":" + String(badRx) + ",\"files\":" + (files && sdOk ? "true" : "false") + "}";
+  s += ",\"rx\":" + String(totalRx) + ",\"bad\":" + String(badRx) + ",\"files\":" + (files && sdOk ? "true" : "false");
+  s += ",\"cloud\":{\"host\":" + jstr(CLOUD_HOST) + ",\"online\":" + (cloudOnline() ? "true" : "false") + ",\"code\":" + String(cloudLastCode);
+  s += ",\"last_ok\":" + jstr(cloudLastOk ? fmtLocal(cloudLastOk) : String("")) + ",\"sent\":" + String(cloudSent) + ",\"failed\":" + String(cloudFailed);
+  s += ",\"queued\":" + String(cloudQn) + ",\"outbox\":" + String((unsigned long)outboxBytes()) + "}";
+  s += ",\"wifi\":" + wifiJson() + "}";
   s += ",\"nodes\":[";
   bool first = true;
   for (auto& n : nodes) if (n.used) { if (!first) s += ','; s += uiNodeJson(n, now); first = false; }
@@ -913,6 +1095,10 @@ bool apiRoute(const String& path, std::function<String(const char*)> arg, bool f
   if (path == "/api/latest") { body = uiJson(files); return true; }
   if (path == "/api/silence") { silenceAlarms(); body = "{\"ok\":true}"; return true; }
   if (path == "/api/zero") { body = zeroBoxTilt() ? "{\"ok\":true}" : "{\"ok\":false}"; return true; }
+  if (path == "/api/leakth") {          // ?mv=..  box leak comb: below this = water
+    body = setLeakTh(arg("mv").toInt()) ? "{\"ok\":true}" : "{\"ok\":false,\"err\":\"threshold must be 100-3000 mV\"}";
+    return true;
+  }
   if (path == "/api/farm") {
     NodeState* n = findNode(arg("node"), false);
     int c = arg("crop").toInt(), t = arg("tex").toInt();
@@ -922,6 +1108,22 @@ bool apiRoute(const String& path, std::function<String(const char*)> arg, bool f
     body = "{\"ok\":true}";
     return true;
   }
+  if (path == "/api/wifi") {          // ?ssid=..&pass=..  or  ?forget=1
+    if (arg("forget") == "1") { staSsid = ""; staPass = ""; }
+    else {
+      String ssid = arg("ssid"), pass = arg("pass");
+      if (ssid.length() < 1 || ssid.length() > 32) { body = "{\"ok\":false,\"err\":\"network name must be 1-32 characters\"}"; return true; }
+      if (!pass.length() && ssid == staSsid) pass = staPass;                 // empty = keep the saved password
+      if (pass.length() && (pass.length() < 8 || pass.length() > 63)) { body = "{\"ok\":false,\"err\":\"password must be 8-63 characters\"}"; return true; }
+      staSsid = ssid; staPass = pass;
+    }
+    wifiSave();
+    wifiApply();
+    logEvent("INFO", staSsid.length() ? "Wi-Fi: joining " + staSsid : String("Wi-Fi: router connection removed"));
+    body = "{\"ok\":true}";
+    return true;
+  }
+  if (path == "/api/wifiscan") { body = wifiScanJson(); return true; }
   if (path == "/api/cmd") {
     NodeState* n = findNode(arg("node"), false);
     String c = arg("c"); c.trim();
@@ -1062,6 +1264,7 @@ void serialTask() {
   }
   else if (c == "ntp") tryNtp();
   else if (c == "nodes") { for (auto& n : nodes) if (n.used) Serial.println(nodeJson(n)); }
+  else if (c == "gwjson") Serial.println(gatewayJson());
   else if (c.startsWith("cmd ")) {
     int sp = c.indexOf(' ', 4);
     if (sp > 0) {
@@ -1073,6 +1276,8 @@ void serialTask() {
   }
   else if (c == "silence") silenceAlarms();
   else if (c == "zero") zeroBoxTilt();
+  else if (c == "leak") Serial.printf("box leak comb %.0f mV, water below %d mV -> %s\n", leakMv, leakThMv, boxLeak ? "WATER" : "dry");
+  else if (c.startsWith("leakth ")) Serial.println(setLeakTh(c.substring(7).toInt()) ? "saved" : "threshold must be 100-3000 mV");
   else if (c == "json") Serial.println(uiJson(false));
   else if (c == "reboot") { Serial.println("rebooting"); Serial.flush(); delay(100); ESP.restart(); }
 }
@@ -1114,6 +1319,7 @@ void setup() {
   adxlOk = adxl.begin(ADDR_ADXL345);
   Preferences p; p.begin("gwcal", true);
   if (p.isKey("tilt_x")) { tiltRef[0] = p.getFloat("tilt_x"); tiltRef[1] = p.getFloat("tilt_y"); tiltRef[2] = p.getFloat("tilt_z"); tiltRefValid = true; }
+  leakThMv = p.getInt("leak_mv", LEAK_THRESH_MV);
   p.end();
 
   SPI.begin(PIN_SCK, PIN_MISO, PIN_MOSI);
@@ -1123,10 +1329,14 @@ void setup() {
   ethStart();
 
 #if WIFI_AP_ENABLE
-  WiFi.mode(strlen(WIFI_STA_SSID) ? WIFI_AP_STA : WIFI_AP);
+  WiFi.persistent(false);             // router settings live in "gwwifi", not in the Wi-Fi driver's own store
+  WiFi.mode(WIFI_AP_STA);             // own access point (this page) + router connection (set on this page)
   WiFi.softAP(AP_SSID, AP_PASS, 1, 0, 4);
   WiFi.setTxPower(WIFI_TX_POWER);
-  if (strlen(WIFI_STA_SSID)) WiFi.begin(WIFI_STA_SSID, WIFI_STA_PASS);
+  WiFi.setAutoReconnect(true);
+  wifiLoad();
+  wifiApply();
+  Serial.println(staSsid.length() ? "Wi-Fi: joining " + staSsid : String("Wi-Fi: no router set (gateway page > Internet Wi-Fi)"));
   webSetup();
 #endif
 
@@ -1147,6 +1357,8 @@ void loop() {
   loraPoll();                         // again: a node may be waiting for its ACK
   ethPoll();
   ethTask();
+  wifiTask();
+  gatewayReportTask();
   buzzerTask();
   serialTask();
 

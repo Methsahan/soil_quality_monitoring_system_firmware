@@ -140,7 +140,7 @@ Reference <input name="ntc_ref" type="number" step="any" placeholder="25.0"> °C
 </div>
 </div><div id="toast"></div>
 <script>
-const CK=['vs_scale','ph_v7','ph_slope','m1_dry','m1_wet','m2_dry','m2_wet','th_a','th_b','ec_k','ntc_beta','ntc_r0','hp_r','hp_len','hp_cs'];
+const CK=['vs_scale','ph_v7','ph_slope','m1_dry','m1_wet','m2_dry','m2_wet','th_a','th_b','ec_k','ntc_beta','ntc_r0','hp_r','hp_len','hp_cs','leak_th'];
 const ROWS={
  soil:[['Temperature 10 cm','f:t10:2','°C'],['Temperature 20 cm','f:t20:2','°C'],['Needle NTC (~30 cm)','f:tntc:2','°C'],['Moisture 10 cm (M1)','f:m1:1','%'],['Moisture 25 cm (M2)','f:m2:1','%'],['Water content θ','f:theta:3','m³/m³'],['pH','f:ph:2',''],['EC at 25 °C','f:ec:0','µS/cm']],
  head:[['Supply PWR_IN','f:vin:3','V'],['3V3 rail','r:vdd:3','V'],['Humidity inside','f:rh_in:1','%'],['Temperature inside','f:t_in:1','°C'],['Air pressure','f:p_hpa:1','hPa'],['Tilt from vertical','f:tilt:1','°'],['Alignment change','f:align:1','°'],['Leak comb','r:leak_v:3','V']],

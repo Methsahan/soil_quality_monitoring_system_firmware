@@ -43,10 +43,20 @@ ol{margin:6px 0;padding-left:20px;color:#cbd5e1}li{margin:3px 0}
 <div id="tabs"></div>
 <div id="panels"></div>
 <div class="c" id="gw"></div>
+<div class="c" id="wifi"><h2>Internet Wi-Fi <span class="k" id="wst"></span></h2>
+<p class="k" style="margin:0 0 8px">The router the gateway uses to send data to the website. Saved in the gateway and used again after a restart. 2.4 GHz networks only.</p>
+<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+<input id="wssid" list="wnets" placeholder="Network name" maxlength="32" style="width:190px" autocomplete="off"><datalist id="wnets"></datalist>
+<button class="s" id="wscan" onclick="wscan()">Scan</button>
+<input id="wpass" type="password" placeholder="Password" maxlength="63" style="width:170px" autocomplete="new-password">
+<label class="k"><input type="checkbox" style="width:auto" onchange="$('wpass').type=this.checked?'text':'password'"> show</label>
+<button onclick="wsave()">Save and connect</button>
+<button class="d" onclick="wforget()">Forget</button>
+</div><div class="k" id="wlist" style="margin-top:6px"></div></div>
 <div class="c"><h2>Recent packets</h2><div style="overflow-x:auto"><table id="hist"></table></div></div>
 </div><div id="toast"></div>
 <script>
-const CK=['vs_scale','ph_v7','ph_slope','m1_dry','m1_wet','m2_dry','m2_wet','th_a','th_b','ec_k','ntc_beta','ntc_r0','hp_r','hp_len','hp_cs'];
+const CK=['vs_scale','ph_v7','ph_slope','m1_dry','m1_wet','m2_dry','m2_wet','th_a','th_b','ec_k','ntc_beta','ntc_r0','hp_r','hp_len','hp_cs','leak_th'];
 let J=null,P={},sel=localStorage.getItem('sel')||'';
 const $=i=>document.getElementById(i);
 const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -55,6 +65,7 @@ function ago(s){if(s==null||s<0)return 'never';if(s<60)return s+' s';if(s<3600)r
 function toast(t,bad){const e=$('toast');e.textContent=t;e.style.background=bad?'#991b1b':'#065f46';e.style.display='block';clearTimeout(e._t);e._t=setTimeout(()=>e.style.display='none',3500)}
 async function get(u){const r=await fetch(u,{cache:'no-store'});return r.json()}
 async function cmd(node,c){try{const j=await get('/api/cmd?node='+encodeURIComponent(node)+'&c='+encodeURIComponent(c));toast(j.ok?node+': '+c+' queued':'Error: '+j.err,!j.ok);poll()}catch(e){toast('Gateway not reachable',1)}}
+function leakTh(cur,now){const v=prompt('Box leak comb now reads '+now+' mV (dry is high, water pulls it down).\nWater alarm below how many mV? (100-3000)',cur);if(v)gw('leakth?mv='+encodeURIComponent(v))}
 async function gw(a){try{const j=await get('/api/'+a);toast(j.ok?'Done':'Error',!j.ok);poll()}catch(e){toast('Gateway not reachable',1)}}
 const R=(l,x,u)=>'<tr><td>'+l+'</td><td class="v"><b data-x="'+x+'">–</b> <span class="u">'+(u||'')+'</span></td></tr>';
 const T=a=>'<table>'+a.join('')+'</table>';
@@ -239,26 +250,69 @@ function upd(n){
   'Collecting: '+ps.n+' samples over '+fmt(ps.span_h,1)+' h (needs about 20 h with a daily temperature swing).';
  const EM=['OFF','SURVIVAL','NORMAL','FULL'];t('emode').textContent=r.emode!=null?'Energy mode: '+EM[r.emode]:'';
 }
+// website upload: off / waiting for network / last result
+function webStatus(c){
+ if(!c||!c.host)return ' · Website: off';
+ let s=' · Website '+c.host+': ';
+ if(!c.online)s+='no internet (Wi-Fi)';
+ else if(c.code>=200&&c.code<300)s+='OK';
+ else if(c.code==401)s+='key rejected';
+ else if(c.code)s+='HTTP '+c.code;
+ else s+=c.sent||c.failed?'cannot connect':'waiting';
+ s+=' (sent '+c.sent+(c.last_ok?', last '+c.last_ok:'')+')';
+ if(c.outbox)s+=', '+Math.ceil(c.outbox/1024)+' kB waiting on SD';
+ return s;
+}
 function render(){
  const g=J.gw;
- $('st').textContent=J.now+' · LoRa '+(g.lora?'OK':'FAIL')+' · SD '+(g.sd?'OK':'FAIL')+' · Ethernet '+(g.eth||'down')+' · Wi-Fi '+g.ap+' · packets '+g.rx+' (CRC errors '+g.bad+')';
+ $('st').textContent=J.now+' · LoRa '+(g.lora?'OK':'FAIL')+' · SD '+(g.sd?'OK':'FAIL')+' · Ethernet '+(g.eth||'down')+' · Wi-Fi '+g.ap+' · packets '+g.rx+' (CRC errors '+g.bad+')'+webStatus(g.cloud);
  $('al').innerHTML=J.alarms.map(a=>'<div class="al '+(a.c?'cr':'wa')+'">'+esc(a.t)+'</div>').join('')+(J.crit&&!J.silenced?'<button class="d" onclick="gw(\'silence\')">Silence alarm</button>':'');
  if(!J.nodes.find(n=>n.id==sel))sel=J.nodes.length?J.nodes[0].id:'';
  $('tabs').innerHTML=J.nodes.length?J.nodes.map(n=>'<button class="'+(n.id==sel?'on':'')+'" onclick="pick(\''+esc(n.id)+'\')">'+esc(n.id)+(n.live>0?' ●':'')+(n.bad?' !':'')+'</button>').join(''):
   '<div class="c k">No nodes heard yet. Power a node: it sends its first reading at once and then stays in live mode for 10 min (if its supply is in FULL energy mode).</div>';
  J.nodes.forEach(upd);
+ wifiStatus(g.wifi);
  for(const id in P)if(!J.nodes.find(n=>n.id==id))P[id].style.display='none';
  $('gw').innerHTML='<h2>Gateway box</h2>'+T([
   '<tr><td>5 V supply</td><td class="v">'+fmt(g.v5,2)+' V</td></tr>',
   '<tr><td>Humidity / temperature</td><td class="v">'+fmt(g.rh,1)+' % / '+fmt(g.t,1)+' °C</td></tr>',
   '<tr><td>Air pressure</td><td class="v">'+fmt(g.p,1)+' hPa</td></tr>',
   '<tr><td>Tilt</td><td class="v">'+fmt(g.tilt,1)+'° '+(g.tiltref?'':'(no reference)')+'</td></tr>',
-  '<tr><td>Leak</td><td class="v '+(g.leak?'badc':'okc')+'">'+(g.leak?'WATER':'dry')+'</td></tr>',
+  '<tr><td>Leak</td><td class="v '+(g.leak?'badc':'okc')+'">'+(g.leak?'WATER':'dry')+' ('+fmt(g.leak_mv,0)+' mV, water below '+g.leak_th+' mV)</td></tr>',
   '<tr><td>RTC</td><td class="v">'+(g.rtc?'OK':'missing')+'</td></tr>'])+
   '<p><button class="s" onclick="if(confirm(\'Save the current box position as 0°?\'))gw(\'zero\')">Zero box tilt</button>'+
+  '<button class="s" onclick="leakTh('+g.leak_th+','+fmt(g.leak_mv,0)+')">Leak threshold</button>'+
   '<button class="s" onclick="location.href=\'/api/latest\'">JSON</button>'+(g.files?'<button class="s" onclick="location.href=\'/files\'">SD files</button>':'')+'</p>';
  $('hist').innerHTML='<tr><th>Time</th><th>Node</th><th>Seq</th><th>Type</th><th>RSSI</th><th>SNR</th><th>Flags</th><th>Raw</th></tr>'+
   (J.hist.length?J.hist.map(h=>'<tr><td>'+h.t+'</td><td>'+esc(h.n)+'</td><td>'+h.s+'</td><td>'+esc(h.r)+'</td><td>'+h.rssi+'</td><td>'+fmt(h.snr,1)+'</td><td>'+esc(h.f)+'</td><td class="mono">'+esc(h.raw)+'</td></tr>').join(''):'<tr><td colspan="8" class="k">No packets yet</td></tr>');
+}
+// ---- Internet Wi-Fi card (built once; only the status line follows the polls)
+let wfill=false;
+function wifiStatus(w){
+ if(!w)return;
+ if(!wfill&&w.ssid){$('wssid').value=w.ssid;wfill=true}
+ const st={connected:'connected to '+esc(w.ssid)+(w.ip?' · '+w.ip+' · '+w.rssi+' dBm':''),connecting:'connecting to '+esc(w.ssid)+'… (if this stays, check the password)',
+  'not found':esc(w.ssid)+' not found (out of range or 5 GHz only?)',failed:'could not join '+esc(w.ssid)+': wrong password?',off:'not set'}[w.state]||w.state;
+ $('wst').innerHTML='· <span class="'+(w.state=='connected'?'okc':w.state=='off'?'':'badc')+'">'+st+'</span>';
+}
+async function wscan(){
+ const b=$('wscan');b.disabled=true;b.textContent='Scanning…';
+ try{let j;for(let i=0;i<20;i++){j=await get('/api/wifiscan');if(!j.busy)break;await new Promise(r=>setTimeout(r,800))}
+  const n=(j&&j.nets)||[];
+  $('wnets').innerHTML=n.map(x=>'<option value="'+esc(x.ssid)+'">').join('');
+  $('wlist').innerHTML=n.length?'Found: '+n.map(x=>'<a href="#" style="color:#93c5fd" onclick="$(\'wssid\').value=this.dataset.s;$(\'wpass\').focus();return false" data-s="'+esc(x.ssid)+'">'+esc(x.ssid)+'</a> <span class="u">'+x.rssi+' dBm'+(x.open?', open':'')+'</span>').join(' · '):'No networks found';
+ }catch(e){toast('Gateway not reachable',1)}
+ b.disabled=false;b.textContent='Scan';
+}
+async function wsave(){
+ const s=$('wssid').value.trim(),p=$('wpass').value;
+ if(!s){toast('Enter the network name',1);return}
+ try{const j=await get('/api/wifi?ssid='+encodeURIComponent(s)+'&pass='+encodeURIComponent(p));
+  toast(j.ok?'Saved, connecting to '+s:'Error: '+j.err,!j.ok);if(j.ok)$('wpass').value='';poll()}catch(e){toast('Gateway not reachable',1)}
+}
+async function wforget(){
+ if(!confirm('Remove the saved router? The gateway stops sending data to the website until a new one is set.'))return;
+ try{const j=await get('/api/wifi?forget=1');toast(j.ok?'Router removed':'Error',!j.ok);$('wssid').value='';wfill=true;poll()}catch(e){toast('Gateway not reachable',1)}
 }
 function pick(id){sel=id;localStorage.setItem('sel',id);render()}
 async function poll(){try{J=await get('/api/latest');render()}catch(e){$('st').textContent='Gateway not reachable, retrying…'}}

@@ -5,6 +5,9 @@
 //    D|<node>|<seq>|<reason>|<flags hex>|f0,f1,f2,...,f19
 //    reason: B = boot, T = timer, S = shock wake, H = heat-pulse result,
 //            L = live mode (node awake, one packet every few seconds)
+//            A = hazard change (a FL_HAZARD_MASK flag was raised or cleared),
+//                sent at once. From deep sleep only supply, tilt, align and
+//                head climate are filled in; other fields are empty.
 //    empty field = not measured / sensor fault (left out of the indices)
 //
 //  Radio: 433 MHz, SF9, BW 125 kHz, CR 4/5, sync 0x12, CRC on (both sides).
@@ -157,6 +160,7 @@ static const uint8_t SMS_RAW_DEC[RW_COUNT] = {
 enum SmsCal {
   CA_VS_SCALE = 0, CA_PH_V7, CA_PH_SLOPE, CA_M1_DRY, CA_M1_WET, CA_M2_DRY, CA_M2_WET,
   CA_TH_A, CA_TH_B, CA_EC_K, CA_NTC_BETA, CA_NTC_R0, CA_HP_R, CA_HP_LEN, CA_HP_CS,
+  CA_LEAK_TH,    // V      leak comb: LEAK_SNS above this = water in the head
   CA_TILT_REF,   // 1 = install alignment baseline saved
   CA_DS_SET,     // 1 = both DS18B20 assigned
   CA_PH4, CA_PH7, CA_PH10,   // Po captured in the buffers (this session)
@@ -166,14 +170,16 @@ enum SmsCal {
 #define CA_EDITABLE CA_TILT_REF
 static const char* const SMS_CAL_NAMES[CA_COUNT] = {
   "vs_scale", "ph_v7", "ph_slope", "m1_dry", "m1_wet", "m2_dry", "m2_wet",
-  "th_a", "th_b", "ec_k", "ntc_beta", "ntc_r0", "hp_r", "hp_len", "hp_cs",
+  "th_a", "th_b", "ec_k", "ntc_beta", "ntc_r0", "hp_r", "hp_len", "hp_cs", "leak_th",
   "tilt_ref", "ds_set", "ph4", "ph7", "ph10", "th_n"
 };
 static const uint8_t SMS_CAL_DEC[CA_COUNT] = {
-  4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 5, 4, 3, 0, 0, 4, 4, 4, 0
+  4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 5, 4, 3, 3, 0, 0, 4, 4, 4, 0
 };
 
 #define FL_CRITICAL_MASK (FL_LEAK | FL_FALLEN | FL_MOVED)
 #define FL_WARNING_MASK  (FL_TILT | FL_SHOCK | FL_HUMID | FL_LOWPWR | FL_HEATER | FL_NTC | \
                           FL_DS1 | FL_DS2 | FL_M1 | FL_M2 | FL_PH | FL_EC | FL_ADS1 | FL_ADS2 | \
                           FL_ADXL | FL_ENV | FL_ALIGN | FL_HEATER_W)
+// hazards: a change in any of these is sent at once (reason 'A'), not at the next reading
+#define FL_HAZARD_MASK   (FL_LEAK | FL_FALLEN | FL_MOVED | FL_TILT | FL_ALIGN | FL_HUMID)

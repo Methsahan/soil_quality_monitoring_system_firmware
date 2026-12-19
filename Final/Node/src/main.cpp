@@ -15,6 +15,12 @@
 //    -> run the command, send the raw-signal packet (+ calibration packet)
 //    -> sensor rail off, ADXL345 armed for a 2 g shock wake, deep sleep
 //
+//  Hazards (leak, fallen / tilted, moved since install, head humidity):
+//  a change is sent at once as an 'A' packet, not at the next reading.
+//    asleep: short wake every HAZARD_CHECK_MIN to read only those sensors
+//            (no packet unless a hazard was raised or cleared)
+//    live mode: checked every second, packet straight away
+//
 //  Energy modes (PWR_IN = supercapacitor stack, thresholds in protocol.h):
 //    FULL > 3.9 V      everything, live mode / Wi-Fi allowed
 //    NORMAL 3.5-3.9 V  all readings + daily heat pulse, no live mode
@@ -86,6 +92,8 @@ RTC_DATA_ATTR int32_t  rtcRhDay = -1;                     // humidity trend: day
 RTC_DATA_ATTR float    rtcRhMax[RH_TREND_DAYS + 1];       //   daily max RH, oldest first
 RTC_DATA_ATTR uint8_t  rtcRhN = 0;                        //   consecutive days stored
 RTC_DATA_ATTR uint32_t rtcSurvivalWakes = 0;              // survival mode: wakes since the last packet
+RTC_DATA_ATTR uint32_t rtcHazardSent = 0;                 // FL_HAZARD_MASK bits the gateway last ACKed
+RTC_DATA_ATTR uint32_t rtcBaseFlags = 0;                  // non-hazard flags of the last full reading
 
 // ---------------- this wake ----------------
 float    fv[F_COUNT];
@@ -345,7 +353,7 @@ static void readLeak() {
   if (!ads2Ok) return;
   float v = adsVolts(ads2, CH2_LEAK, GAIN_ONE, 2);
   rv[RW_LEAK_V] = v;
-  if (v > LEAK_THRESH_V) flags |= FL_LEAK;
+  if (v > cal.leakTh) flags |= FL_LEAK;
 }
 
 static void readEnv() {
@@ -611,6 +619,7 @@ static float calValue(int i) {
     case CA_HP_R:     return cal.hpR;
     case CA_HP_LEN:   return cal.hpLen;
     case CA_HP_CS:    return cal.hpCs;
+    case CA_LEAK_TH:  return cal.leakTh;
     case CA_TILT_REF: return cal.tiltRefValid ? 1 : 0;
     case CA_DS_SET:   return cal.dsAssigned ? 1 : 0;
     case CA_PH4:      return rtcPhPo[0];
@@ -686,6 +695,22 @@ static bool sendPacket(const String& msg) {
   Serial.println("No ACK");
   lastAckOk = false; lastTxMs = millis();
   return false;
+}
+
+static bool hazardChanged() { return (flags & FL_HAZARD_MASK) != rtcHazardSent; }
+
+// data packet from the current readings. Remembers which hazards the gateway
+// has (only once ACKed, so an unsent hazard change is tried again).
+static bool sendData(char reason) {
+  bool full = reason != 'S' && reason != 'A';         // all sensors read in this packet
+  if (full) rtcBaseFlags = flags & ~(FL_HAZARD_MASK | FL_HP_DONE | FL_SHOCK);
+  bool acked = sendPacket(buildPacket(reason));
+  if (acked) {
+    // a shock wake does not read the humidity: keep what the gateway has for it
+    uint32_t fresh = reason == 'S' ? (FL_HAZARD_MASK & ~FL_HUMID) : FL_HAZARD_MASK;
+    rtcHazardSent = (rtcHazardSent & ~fresh) | (flags & fresh);
+  }
+  return acked;
 }
 
 // packet without ACK (raw / calibration), sent right after the data packet
@@ -883,6 +908,7 @@ static void execCommand(const String& c) {
     if (k < 0 || !a2.length()) { setResult("SET <key> <value>"); return; }
     float v = a2.toFloat();
     if (k != CA_TH_A && k != CA_TH_B && v <= 0) { setResult("%s must be > 0", a1.c_str()); return; }
+    if (k == CA_LEAK_TH && v >= 3.2f) { setResult("leak_th must be below 3.2 V"); return; }
     saveCal(SMS_CAL_NAMES[k], v);
     setResult("%s = %.5g saved", SMS_CAL_NAMES[k], v);
   }
@@ -1060,7 +1086,7 @@ static void runLongJob() {
     else setResult("heat pulse failed (heater %.1f ohm)", fv[F_HEATER_R]);
     if (!rtcTimeValid) flags |= FL_NOTIME;
     rtcSeq++;
-    afterData(sendPacket(buildPacket('H')));
+    afterData(sendData('H'));
   } else {
     bool ok = runHeatPulse(1.0f, false);
     busyWhat = nullptr;
@@ -1082,7 +1108,9 @@ static void runLongJob() {
 static void readQuick() {
   memcpy(fv, snapF, sizeof(fv));
   memcpy(rv, snapR, sizeof(rv));
-  flags = snapFlags & ~FL_HP_DONE;
+  // hazards are re-evaluated every quick read (they are sent at once when they change)
+  uint32_t prevHaz = snapFlags & FL_HAZARD_MASK;
+  flags = snapFlags & ~(FL_HP_DONE | FL_HAZARD_MASK | FL_ADXL);
   readSupply();
   if (ads2Ok) {
     float v1 = adsVolts(ads2, CH2_M1, GAIN_ONE, 4);
@@ -1092,7 +1120,8 @@ static void readQuick() {
     fv[F_M2] = (v2 < 0.3f || v2 > 3.0f) ? NAN : moistIndex(v2, cal.m2Dry, cal.m2Wet);
     fv[F_THETA] = isnan(fv[F_M2]) ? NAN : cal.thA * fv[F_M2] / 100.0f + cal.thB;
     rv[RW_LEAK_V] = adsVolts(ads2, CH2_LEAK, GAIN_ONE, 2);
-  }
+    if (rv[RW_LEAK_V] > cal.leakTh) flags |= FL_LEAK;
+  } else flags |= prevHaz & FL_LEAK;
   serviceWeb();
   if (ads1Ok) {
     float v = adsVolts(ads1, CH1_NTC, GAIN_ONE, 4);
@@ -1108,11 +1137,15 @@ static void readQuick() {
   }
   serviceWeb();
   readTilt(6);
+  // being moved (not 1 g) or no ADXL: keep the last tilt / alignment state
+  if (flags & FL_ADXL) flags |= prevHaz & (FL_TILT | FL_FALLEN | FL_ALIGN | FL_MOVED);
   serviceWeb();
   readEnv();
-  // page data only (flags stay from the last full reading)
+  if (!ahtOk) flags |= prevHaz & FL_HUMID;
+  // page data (the slow sensors' values and fault flags stay from the last full reading)
   memcpy(snapF, fv, sizeof(snapF));
   memcpy(snapR, rv, sizeof(snapR));
+  snapFlags = flags;
   snapMs = millis();
 }
 
@@ -1123,6 +1156,7 @@ static void liveLoop() {
   else Serial.println("Live mode: deep sleep is OFF (DEEP_SLEEP_ENABLE 0), staying awake");
   sensorsOn();
   webStart();
+  uint32_t hazardTried = rtcHazardSent;               // hazard state of the last packet sent
   while (liveContinues()) {
     feedWdt();
     uint32_t t0 = millis();
@@ -1134,7 +1168,11 @@ static void liveLoop() {
     if (!rtcTimeValid) flags |= FL_NOTIME;
     snapshot();
     rtcSeq++;
-    afterData(sendPacket(buildPacket('L')));
+    bool hazard = hazardChanged();
+    if (hazard) Serial.printf("Hazard change 0x%05lX -> 0x%05lX: sending now\n",
+                              (unsigned long)rtcHazardSent, (unsigned long)(flags & FL_HAZARD_MASK));
+    hazardTried = flags & FL_HAZARD_MASK;
+    afterData(sendData(hazard ? 'A' : 'L'));          // 'A' is logged and alarmed by the gateway, 'L' is not
     if (longJob != JOB_NONE) runLongJob();
     uint32_t tq = millis();
     while (millis() - t0 < LIVE_PERIOD_S * 1000UL && liveContinues()) {
@@ -1142,7 +1180,12 @@ static void liveLoop() {
       serviceWeb();
       runWebCmds();
       if (longJob != JOB_NONE) runLongJob();
-      if (millis() - tq >= LIVE_FAST_MS) { tq = millis(); readQuick(); }
+      if (millis() - tq >= LIVE_FAST_MS) {
+        tq = millis(); readQuick();
+        // hazard changed since the last packet: full reading and packet now, not at the period end
+        // (not again for a state already tried and not ACKed: that waits for the normal period)
+        if (hazardChanged() && (flags & FL_HAZARD_MASK) != hazardTried) break;
+      }
       if (Serial.available()) {
         String c = Serial.readStringUntil('\n'); c.trim();
         if (c == "stop") { liveUntilMs = millis(); sleepRequested = true; }
@@ -1176,6 +1219,8 @@ static void goToSleep(uint32_t seconds, bool armShock) {
     else adxl.disableInts();
   }
   if (armShock && adxlOk) esp_deep_sleep_enable_gpio_wakeup(BIT(PIN_ADXL_INT), ESP_GPIO_WAKEUP_GPIO_HIGH);
+  // wake in between for a hazard check (not in OFF mode: the supercaps need every bit of charge)
+  if (HAZARD_CHECK_MIN > 0 && emode != EM_OFF && seconds > HAZARD_CHECK_MIN * 60UL) seconds = HAZARD_CHECK_MIN * 60UL;
   if (seconds < 10) seconds = 10;
   esp_sleep_enable_timer_wakeup((uint64_t)seconds * 1000000ULL);
   Serial.printf("Sleep %lu s (shock wake %s)\n", (unsigned long)seconds, armShock ? "on" : "off");
@@ -1193,6 +1238,27 @@ static void scheduleNextWake() {
   time_t now = nowEpoch();
   if (rtcNextWake == 0) rtcNextWake = now;
   while (rtcNextWake <= now + 5) rtcNextWake += intervalMin() * 60;
+}
+
+// Timer wake between readings: check only the hazard sensors (leak, tilt /
+// alignment, head humidity). A packet goes out only when a hazard was raised
+// or cleared since the gateway last heard; then straight back to sleep.
+static void hazardCheck() {
+  readSupply();
+  if (emode != EM_OFF) {
+    readTilt();
+    readEnv();
+    if (ads2Ok) { sensorsOn(); readLeak(); sensorsOff(); }
+    if (hazardChanged()) {
+      Serial.printf("Hazard change 0x%05lX -> 0x%05lX: sending now\n",
+                    (unsigned long)rtcHazardSent, (unsigned long)(flags & FL_HAZARD_MASK));
+      flags |= rtcBaseFlags;                         // keep the sensor-fault flags of the last full reading
+      if (!rtcTimeValid) flags |= FL_NOTIME;
+      rtcSeq++;
+      afterData(sendData('A'));
+    }
+  }
+  goToSleep(secondsToNextWake(), rtcShockArmed);     // shock wake stays as the last reading left it
 }
 
 // =====================================================================
@@ -1221,7 +1287,7 @@ static void console() {
     }
     else if (c == "send") {
       clearReadings(); readSupply(); readAllSensors(false); sensorsOff();
-      rtcSeq++; afterData(sendPacket(buildPacket('B')));
+      rtcSeq++; afterData(sendData('B'));
     }
     else if (c == "cal") calPrint(cal);
     else if (c.startsWith("id ")) { String id = c.substring(3); id.trim(); calPutString("node_id", id.c_str()); calLoad(cal); Serial.printf("node id = %s\n", cal.nodeId); }
@@ -1325,11 +1391,14 @@ void setup() {
     readTilt();
     if (ads2Ok) { sensorsOn(); readLeak(); sensorsOff(); }
     rtcSeq++;
-    afterData(sendPacket(buildPacket('S')));
+    afterData(sendData('S'));
     if (liveWanted && emode == EM_FULL) { liveLoop(); scheduleNextWake(); }
     rtcShockArmed = false;                            // re-armed at the next scheduled wake
     goToSleep(secondsToNextWake(), false);
   }
+
+  // ---------------- hazard check between readings ----------------
+  if (cause == ESP_SLEEP_WAKEUP_TIMER && nowEpoch() + 5 < rtcNextWake) hazardCheck();   // does not return
 
   // ---------------- scheduled / boot reading ----------------
   if (cause == ESP_SLEEP_WAKEUP_TIMER) rtcTimerWakes++;
@@ -1371,7 +1440,7 @@ void setup() {
   snapshot();                                        // first values for the node web page
   rtcSeq++;
   printReadings();
-  afterData(sendPacket(buildPacket(coldBoot ? 'B' : 'T')));
+  afterData(sendData(coldBoot ? 'B' : 'T'));
 
   // live mode (after power-on, or asked for by the web UI) - not on a weak supply
   if (liveWanted) {
