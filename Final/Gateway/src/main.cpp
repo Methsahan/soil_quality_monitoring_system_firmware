@@ -64,10 +64,15 @@ class EthServer : public EthernetServer {
 };
 
 // ---------------- devices ----------------
-#if OLED_SH1106
-U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
+#if OLED_FLIP
+#define OLED_ROT U8G2_R2
 #else
-U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
+#define OLED_ROT U8G2_R0
+#endif
+#if OLED_SH1106
+U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2(OLED_ROT, U8X8_PIN_NONE);
+#else
+U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(OLED_ROT, U8X8_PIN_NONE);
 #endif
 RTC_DS3231 rtc;
 Adafruit_AHTX0 aht;
@@ -394,17 +399,25 @@ void outboxFlush() {
 // slow internet connection never blocks the node's raw / calibration packets.
 #define CLOUD_Q_LEN 4
 String cloudQ[CLOUD_Q_LEN]; int cloudQn = 0;
+int cloudQSlot[CLOUD_Q_LEN]; uint32_t cloudQSeq[CLOUD_Q_LEN];   // node slot / packet seq of each post (-1 = not a node post)
 uint32_t lastLoraRxMs = 0;
-void cloudSend(const String& json) {
+void cloudSend(const String& json, int slot = -1, uint32_t seq = 0) {
   if (strlen(CLOUD_HOST) == 0) return;                 // no cloud configured: SD log only
-  if (cloudQn < CLOUD_Q_LEN) cloudQ[cloudQn++] = json;
+  if (cloudQn < CLOUD_Q_LEN) { cloudQSlot[cloudQn] = slot; cloudQSeq[cloudQn] = seq; cloudQ[cloudQn++] = json; }
   else outboxAdd(json);
+}
+// the raw packet (energy mode, interval) arrives right after the data packet: put it
+// into the post of that packet if the post is still waiting in RAM
+void cloudRefresh(const NodeState& n, uint32_t seq) {
+  int slot = &n - nodes;
+  for (int i = 0; i < cloudQn; i++)
+    if (cloudQSlot[i] == slot && cloudQSeq[i] == seq && n.lastSeq == seq) cloudQ[i] = nodeJson(n);
 }
 bool radioQuiet() { return millis() - lastLoraRxMs > 3000; }
 void cloudTask() {
   if (!cloudQn || !radioQuiet()) return;
   String j = cloudQ[0];
-  for (int i = 1; i < cloudQn; i++) cloudQ[i - 1] = cloudQ[i];
+  for (int i = 1; i < cloudQn; i++) { cloudQ[i - 1] = cloudQ[i]; cloudQSlot[i - 1] = cloudQSlot[i]; cloudQSeq[i - 1] = cloudQSeq[i]; }
   cloudQ[--cloudQn] = "";
   bool backlog = sdOk && SD.exists(OUTBOX_PATH);       // keep the order: behind a backlog, queue
   if (backlog || !cloudOnline() || !cloudPost(j)) outboxAdd(j);
@@ -664,8 +677,8 @@ void handleData(const String& s, int rssi, float snr) {
   float vals[F_COUNT];
   parseCsv(csv, vals, F_COUNT);
   if (reason == 'S') {
-    // shock event: only supply, tilt and leak are fresh
-    n.f[F_VIN] = vals[F_VIN]; n.f[F_TILT] = vals[F_TILT];
+    // shock event: only supply, tilt, alignment and leak are fresh, keep the rest
+    for (int i = 0; i < F_COUNT; i++) if (!isnan(vals[i])) n.f[i] = vals[i];
     logEvent("WARN", String(n.id) + " was hit or moved (tilt " + fmtField(vals[F_TILT], 1) + " deg)");
     beep(2);
   } else if (reason == 'A') {
@@ -691,7 +704,7 @@ void handleData(const String& s, int rssi, float snr) {
   addHistory(n.id, seq, rssi, snr, flags, reason, s);
   logPacket(n, rssi, snr);
   evaluateAlarms();                                   // alerts in the cloud post match this packet
-  cloudSend(nodeJson(n));
+  cloudSend(nodeJson(n), &n - nodes, seq);
 }
 
 // R|node|seq|doneId|result|csv
@@ -710,6 +723,7 @@ void handleRaw(const String& s) {
   n.doneId = done; n.result = result;
   // the command is done: take it off the queue (any node: an ID change renames the sender)
   if (done) for (auto& m : nodes) if (m.used && m.qn && m.q[0].id == done) popCmd(m);
+  cloudRefresh(n, strtoul(s.substring(p[1] + 1, p[2]).c_str(), nullptr, 10));
   Serial.printf("RAW %s live %s s, cmd #%u %s\n", n.id, fmtField(n.raw[RW_LIVE_S], 0).c_str(), done, result.c_str());
 }
 
@@ -1295,6 +1309,7 @@ void setup() {
   analogSetAttenuation(ADC_11db);
 
   Serial.begin(115200);
+  Serial.setTxTimeoutMs(0);           // never wait on USB serial (cable in, no monitor): the loop must stay free for ACKs
   delay(1500);
   Serial.println("\n=== Soil Health gateway (final firmware) ===");
   // command ids start at a random point, so a node never mistakes a new

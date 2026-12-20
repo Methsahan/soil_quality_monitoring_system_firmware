@@ -2,7 +2,7 @@
 //  SMS LoRa protocol  (shared by Node and Central_device)
 //
 //  Data packet (node -> gateway), plain text, LoRa CRC on:
-//    D|<node>|<seq>|<reason>|<flags hex>|f0,f1,f2,...,f19
+//    D|<node>|<seq>|<reason>|<flags hex>|f0,f1,f2,...,f20
 //    reason: B = boot, T = timer, S = shock wake, H = heat-pulse result,
 //            L = live mode (node awake, one packet every few seconds)
 //            A = hazard change (a FL_HAZARD_MASK flag was raised or cleared),

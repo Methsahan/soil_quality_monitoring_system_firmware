@@ -108,6 +108,7 @@ static void feedWdt() { esp_task_wdt_reset(); }
 
 // live mode / commands
 bool     liveActive = false;      // inside liveLoop()
+bool     wifiBlocked = false;     // last restart was a brown-out: no Wi-Fi access point this time
 bool     liveWanted = false;      // enter liveLoop() before sleeping
 uint32_t liveUntilMs = 0;
 bool     calDirty = true;         // send the calibration packet
@@ -160,6 +161,21 @@ static float adsVolts(Adafruit_ADS1115& a, uint8_t ch, adsGain_t g, int n = 4) {
 
 static uint16_t intervalMin() {
   return rtcIntervalMin ? rtcIntervalMin : WAKE_INTERVAL_MIN;
+}
+
+// reading interval: kept in flash (NVS smscal/interval) so a reset or power loss keeps it
+static uint16_t loadIntervalMin() {
+  Preferences p; p.begin("smscal", true);
+  uint16_t m = p.getUShort("interval", 0);
+  p.end();
+  return (m >= 1 && m <= 240) ? m : 0;
+}
+static void setIntervalMin(uint16_t m) {
+  rtcIntervalMin = m;
+  Preferences p; p.begin("smscal", false); p.putUShort("interval", m); p.end();
+  // apply now: the next reading comes one new interval from now, not at the old schedule
+  time_t next = nowEpoch() + (time_t)m * 60;
+  if (rtcNextWake == 0 || next < rtcNextWake) rtcNextWake = next;
 }
 
 static void sensorsOn() {
@@ -658,10 +674,12 @@ static bool sendPacket(const String& msg) {
   ackCmd = ""; ackCmdId = 0;
   if (!loraOk) return false;
   for (int attempt = 1; attempt <= TX_RETRIES; attempt++) {
+    // print first: nothing may run between the end of TX and listening for the
+    // ACK (the gateway answers ~30 ms after the packet)
+    Serial.printf("TX (%d/%d, %u B): %s\n", attempt, TX_RETRIES, msg.length(), msg.c_str());
     LoRa.beginPacket();
     LoRa.print(msg);
     LoRa.endPacket();                                // blocking until sent
-    Serial.printf("TX (%d/%d, %u B): %s\n", attempt, TX_RETRIES, msg.length(), msg.c_str());
     uint32_t t0 = millis();
     while (millis() - t0 < ACK_TIMEOUT_MS) {
       int n = LoRa.parsePacket();
@@ -698,11 +716,13 @@ static bool sendPacket(const String& msg) {
 }
 
 static bool hazardChanged() { return (flags & FL_HAZARD_MASK) != rtcHazardSent; }
+static bool lastSentFull = false;                    // last data packet carried a full reading
 
 // data packet from the current readings. Remembers which hazards the gateway
 // has (only once ACKed, so an unsent hazard change is tried again).
 static bool sendData(char reason) {
   bool full = reason != 'S' && reason != 'A';         // all sensors read in this packet
+  lastSentFull = full;
   if (full) rtcBaseFlags = flags & ~(FL_HAZARD_MASK | FL_HP_DONE | FL_SHOCK);
   bool acked = sendPacket(buildPacket(reason));
   if (acked) {
@@ -803,7 +823,7 @@ static void execCommand(const String& c) {
   else if (op[0] == 'I' && digitsAfter) {
     int m = op.substring(1).toInt();
     if (m < 1 || m > 240) { setResult("interval must be 1-240 min"); return; }
-    rtcIntervalMin = m;
+    setIntervalMin(m);
     setResult("interval %d min", m);
   }
   else if (op[0] == 'L' && digitsAfter) {
@@ -915,23 +935,32 @@ static void execCommand(const String& c) {
   else setResult("unknown command: %s", op.c_str());
 }
 
-// run the command from the last ACK once
-static void processAck() {
-  if (!ackCmd.length()) return;
-  if (ackCmdId && ackCmdId == rtcLastCmdId) { ackCmd = ""; return; }   // already done
+// run the command from the last ACK once. Returns true if the ACK carried a command.
+static bool processAck() {
+  if (!ackCmd.length()) return false;
+  if (ackCmdId && ackCmdId == rtcLastCmdId) { ackCmd = ""; return true; }   // already done (gateway missed the reply)
   Serial.printf("CMD #%u: %s\n", ackCmdId, ackCmd.c_str());
   String c = ackCmd;
   ackCmd = "";
   rtcLastCmdId = ackCmdId;
   execCommand(c);
+  return true;
 }
 
-// raw packet (+ calibration packet) after a data packet
+// raw packet (+ calibration packet) after a data packet. The raw packet tells the
+// gateway the command is done; if it got one, ask at once for the next queued
+// command (outside live mode it would otherwise wait a whole interval each).
 static void afterData(bool acked) {
-  if (acked) processAck();
-  sendRaw();
-  if (calDirty || rtcSeq % CAL_EVERY_N == 0) sendCal();
-  if (rebootAfter) { Serial.println("Reboot requested by gateway"); Serial.flush(); delay(100); ESP.restart(); }
+  bool hadCmd = acked && processAck();
+  for (int i = 0; ; i++) {
+    sendRaw();
+    if (calDirty || rtcSeq % CAL_EVERY_N == 0) sendCal();
+    if (rebootAfter) { Serial.println("Reboot requested by gateway"); Serial.flush(); delay(100); ESP.restart(); }
+    if (!hadCmd || liveActive || !lastSentFull || i >= CMD_FOLLOWUP_MAX) break;
+    delay(150);                                      // gateway handles the raw / cal packets
+    rtcSeq++;
+    hadCmd = sendPacket(buildPacket('L')) && processAck();   // 'L': not logged or uploaded by the gateway
+  }
 }
 
 // =====================================================================
@@ -1016,9 +1045,11 @@ static void keepAwake() {
 
 static void webStart() {
   if (!NODE_WIFI_ENABLE || webOn) return;
+  if (wifiBlocked) { Serial.println("Web UI off: last restart was a brown-out (supply too weak for Wi-Fi)"); return; }
   static bool routes = false;
   String ssid = String("SMS-") + cal.nodeId;
   WiFi.mode(WIFI_AP);
+  WiFi.setTxPower(NODE_WIFI_TX_POWER);               // low power before the AP starts: smaller current spike
   WiFi.softAP(ssid.c_str(), NODE_AP_PASS, NODE_AP_CHANNEL, 0, 2);
   WiFi.setTxPower(NODE_WIFI_TX_POWER);
   if (!routes) {
@@ -1292,7 +1323,11 @@ static void console() {
     else if (c == "cal") calPrint(cal);
     else if (c.startsWith("id ")) { String id = c.substring(3); id.trim(); calPutString("node_id", id.c_str()); calLoad(cal); Serial.printf("node id = %s\n", cal.nodeId); }
     else if (c == "zero") { execCommand("Z"); }
-    else if (c.startsWith("interval ")) { rtcIntervalMin = c.substring(9).toInt(); Serial.printf("interval %u min (until power loss)\n", intervalMin()); }
+    else if (c.startsWith("interval ")) {
+      int m = c.substring(9).toInt();
+      if (m >= 1 && m <= 240) setIntervalMin(m);
+      Serial.printf("interval %u min (saved)\n", intervalMin());
+    }
     else if (c == "ds") {
       sensorsOn(); ds18.begin(); DeviceAddress a;
       for (int i = 0; i < ds18.getDeviceCount(); i++) if (ds18.getAddress(a, i)) {
@@ -1317,6 +1352,9 @@ void setup() {
   pinMode(PIN_ADXL_INT, INPUT);
 
   Serial.begin(115200);
+  // never wait on USB serial: with the cable in but no monitor reading, each print
+  // would block up to 2 s (and the node would miss the gateway's ACK)
+  Serial.setTxTimeoutMs(0);
   esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
   bool coldBoot = (cause != ESP_SLEEP_WAKEUP_TIMER && cause != ESP_SLEEP_WAKEUP_GPIO);
   if (coldBoot) {
@@ -1328,6 +1366,16 @@ void setup() {
   Serial.printf("\nboot: wake cause %d, reset reason %d\n", (int)cause, (int)esp_reset_reason());
 
   calLoad(cal);
+  if (!rtcIntervalMin) rtcIntervalMin = loadIntervalMin();   // after power-on / reset
+  {
+    // an abnormal restart is reported to the gateway (shown as the node's reply);
+    // after a brown-out the Wi-Fi access point stays off (its current spike caused it)
+    esp_reset_reason_t rr = esp_reset_reason();
+    const char* why = rr == ESP_RST_BROWNOUT ? "brown-out (supply too weak)" : rr == ESP_RST_PANIC ? "crash" :
+                      (rr == ESP_RST_INT_WDT || rr == ESP_RST_TASK_WDT || rr == ESP_RST_WDT) ? "watchdog" : nullptr;
+    if (why) { setResult("restarted: %s", why); Serial.printf("!!! Restarted by %s\n", why); }
+    wifiBlocked = rr == ESP_RST_BROWNOUT;
+  }
   clearReadings();
   for (int i = 0; i < F_COUNT; i++) { snapF[i] = NAN; hpF[i] = NAN; }
   for (int i = 0; i < RW_COUNT; i++) snapR[i] = NAN;
@@ -1390,6 +1438,9 @@ void setup() {
     if (emode == EM_OFF) { rtcShockArmed = false; goToSleep(secondsToNextWake(), false); }
     readTilt();
     if (ads2Ok) { sensorsOn(); readLeak(); sensorsOff(); }
+    // the gateway replaces its flags with this packet's: keep the sensor faults of the
+    // last full reading and the humidity flag (not read on a shock wake)
+    flags |= rtcBaseFlags | (rtcHazardSent & FL_HUMID);
     rtcSeq++;
     afterData(sendData('S'));
     if (liveWanted && emode == EM_FULL) { liveLoop(); scheduleNextWake(); }

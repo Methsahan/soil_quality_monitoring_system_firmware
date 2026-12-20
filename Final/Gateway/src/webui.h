@@ -246,6 +246,10 @@ function upd(n){
  if(p.dataset.farm!==n.crop+'/'+n.tex){p.dataset.farm=n.crop+'/'+n.tex;
   p.querySelector('[name="crop"]').innerHTML=J.crops.map((x,i)=>'<option value="'+i+'"'+(i==n.crop?' selected':'')+'>'+esc(x)+'</option>').join('');
   p.querySelector('[name="tex"]').innerHTML=J.textures.map((x,i)=>'<option value="'+i+'"'+(i==n.tex?' selected':'')+'>'+esc(x)+'</option>').join('')}
+ // interval list shows the node's real interval (not a fixed default)
+ const is=p.querySelector('[name="int"]');
+ if(p.dataset.int!=n.interval&&document.activeElement!==is){p.dataset.int=n.interval;
+  if(![...is.options].some(o=>o.value==n.interval))is.add(new Option(n.interval));is.value=String(n.interval)}
  const ps=n.pas;t('pas').innerHTML=ps.ok?'Diffusivity α '+fmt(ps.alpha,3)+' mm²/s from a peak delay of '+fmt(ps.lag_h,1)+' h (amplitude method '+fmt(ps.alpha_amp,3)+'). Daily swing '+fmt(ps.amp1,2)+' / '+fmt(ps.amp2,2)+' °C.':
   'Collecting: '+ps.n+' samples over '+fmt(ps.span_h,1)+' h (needs about 20 h with a daily temperature swing).';
  const EM=['OFF','SURVIVAL','NORMAL','FULL'];t('emode').textContent=r.emode!=null?'Energy mode: '+EM[r.emode]:'';

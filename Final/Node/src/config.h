@@ -89,6 +89,7 @@
 #define LORA_TX_DBM      17
 #define ACK_TIMEOUT_MS   1500      // SF9: the ACK itself is ~0.2 s on air
 #define TX_RETRIES       3
+#define CMD_FOLLOWUP_MAX 6         // after a command in the ACK: ask again at once for up to this many more
 
 // ---------------- Power management (PWR_IN = supercap stack or USB) ----------------
 // Energy modes from PWR_IN: thresholds EM_FULL_V / EM_NORMAL_V / EM_SURVIVAL_V in protocol.h

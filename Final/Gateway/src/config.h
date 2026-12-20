@@ -32,6 +32,7 @@
 // Your bench receiver used a 1.3" SH1106. The PCB guide lists a 0.96" OLED,
 // which is usually SSD1306. Pick the controller of the module you fit.
 #define OLED_SH1106    1    // 1 = SH1106, 0 = SSD1306
+#define OLED_FLIP      1    // 1 = rotate 180° (upside down), 0 = normal
 
 // ---------------- LoRa (must match the nodes) ----------------
 #define LORA_FREQ      433E6
